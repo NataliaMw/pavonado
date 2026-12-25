@@ -5,9 +5,10 @@ import { restore } from '../src/app/storage'
 import { BOILS_AT, FLASHES_AT, dropState, newDrop, stepDrop } from '../src/sim/drop'
 import { TEMPER_STEPS, grow } from '../src/sim/oxide'
 import { Plate, STEP, engraveFirstGroove } from '../src/sim/plate'
+import { reflection, windowCover } from '../src/app/light'
 import { follow, rest } from '../src/app/spring'
 import { camera, planeToScreen, screenToPlane } from '../src/render/camera'
-import { TOOLS, benchLayout } from '../src/app/layout'
+import { PROPS, benchLayout } from '../src/app/layout'
 
 const SIZE = 512
 const CENTRE = 256
@@ -207,10 +208,30 @@ describe('hands and screen', () => {
     expect(sy).toBeCloseTo(700, 5)
   })
 
+  it('gives the plate most of the height and keeps the tools off it', () => {
+    const layout = benchLayout(1440, 900, 1, false)
+    expect(layout.plate.h / 900).toBeGreaterThan(0.84)
+    for (const prop of PROPS) {
+      const { hit } = layout.slots[prop]
+      const apart = hit.x + hit.w <= layout.plate.x || hit.x >= layout.plate.x + layout.plate.w
+      expect(apart, prop).toBe(true)
+    }
+  })
+
+  it('keeps the window on at least a third of the steel at any tilt', () => {
+    for (let x = -2; x <= 2; x += 0.25) {
+      for (let y = -2; y <= 2; y += 0.25) {
+        const light = reflection([x, y])
+        expect(windowCover(light)).toBeGreaterThan(1 / 3)
+        expect(Math.abs(light.sheen)).toBeLessThan(0.5)
+      }
+    }
+  })
+
   it('keeps plate and tools inside the screen at both widths', () => {
     for (const [width, height, aspect] of [[1440, 900, 1], [390, 844, 0.62]]) {
       const layout = benchLayout(width, height, aspect, true)
-      for (const rect of [layout.plate, layout.reference, ...TOOLS.map((t) => layout.slots[t].tag), ...layout.nav]) {
+      for (const rect of [layout.plate, layout.reference, ...PROPS.map((t) => layout.slots[t].tag), ...layout.nails]) {
         expect(rect.x).toBeGreaterThanOrEqual(0)
         expect(rect.x + rect.w).toBeLessThanOrEqual(width)
         expect(rect.y + rect.h).toBeLessThanOrEqual(height)

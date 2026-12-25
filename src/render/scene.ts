@@ -2,21 +2,24 @@ import { fromByte, type Snapshot } from '../sim/codec'
 import type { Plate } from '../sim/plate'
 import { emptyBox, type Box } from '../sim/heat'
 import { BARE_LINEAR, LUT_SIZE, buildTintTable } from '../color/film'
-import { TOOLS, type BenchLayout, type Rect, type Tool } from '../app/layout'
-import type { Held, PlateHandle, PlateView, Stage } from './stage'
+import { PROPS, type BenchLayout, type Prop, type Rect } from '../app/layout'
+import { reflection } from '../app/light'
+import type { Ground, Held, PlateHandle, PlateView, Stage } from './stage'
 import { camera, planeToScreen, screenToPlane, type Camera } from './camera'
 import { Program, release, target, texture, type GL, type Target } from './gl'
 import { PLATE_SHADER } from './plateShader'
-import { BENCH_SHADER, ENVIRONMENT_SHADER, FITTING_SHADER, FLAME_SHADER, SPRITE_SHADER, TOOL_SHADER } from './sceneShaders'
+import { BENCH_SHADER, ENVIRONMENT_SHADER, FLAME_SHADER, GLOW_SHADER, NAIL_SHADER, SHADOW_SHADER, SPRITE_SHADER, TOOL_SHADER, VIEW_SHADER } from './sceneShaders'
 
 export const BENCH_TILT = 0.27
-export const PLATE_DEPTH = 14
+export const PLATE_DEPTH = 30
+const MAX_RATIO = 1.5
 
 interface PlateTextures extends PlateHandle {
   thickness: WebGLTexture
   rise: WebGLTexture
   cover: WebGLTexture
   grain: WebGLTexture
+  order: WebGLTexture
   filled: Plate | null
   touched: Box
 }
@@ -37,7 +40,7 @@ export function benchPlate(rect: Rect, width: number, height: number): Rect {
   return { x: left, y: middle - (bottom - top) / 2, w: right - left, h: bottom - top }
 }
 
-const TIPS: Partial<Record<Tool, [number, number, number]>> = {
+const TIPS: Record<Prop, [number, number, number]> = {
   torch: [-52, 34, 22],
   engraver: [-47, 34, 4],
   rag: [0, 0, 8],
@@ -45,17 +48,20 @@ const TIPS: Partial<Record<Tool, [number, number, number]>> = {
   brass: [0, 0, 8],
   stone: [0, 0, 6],
   water: [-38, -36, 34],
+  bell: [0, 0, 20],
 }
+
+type Name = 'plate' | 'bench' | 'tool' | 'sprite' | 'flame' | 'glow' | 'shadow' | 'nail' | 'view'
 
 export class Scene implements Stage {
   readonly renderer: string
   private readonly gl: GL
-  private readonly programs: Record<'plate' | 'bench' | 'tool' | 'sprite' | 'flame' | 'fitting', Program>
+  private readonly programs: Record<Name, Program>
   private readonly tint: WebGLTexture
   private readonly environment: Target
-  private bench: Target | null = null
-  private wall: Target | null = null
-  private sprites = new Map<Tool, Sprite>()
+  private grounds = new Map<Ground, Target>()
+  private rested = new Map<Prop, Sprite>()
+  private carried = new Map<Prop, Sprite>()
   private view: Camera = camera(1, 1, BENCH_TILT)
   private ratio = 1
   private scratch = new Float32Array(0)
@@ -78,56 +84,78 @@ export class Scene implements Stage {
       tool: new Program(gl, TOOL_SHADER),
       sprite: new Program(gl, SPRITE_SHADER),
       flame: new Program(gl, FLAME_SHADER),
-      fitting: new Program(gl, FITTING_SHADER),
+      glow: new Program(gl, GLOW_SHADER),
+      shadow: new Program(gl, SHADOW_SHADER),
+      nail: new Program(gl, NAIL_SHADER),
+      view: new Program(gl, VIEW_SHADER),
     }
     gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1)
     this.tint = texture(gl, gl.LINEAR)
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGB16F, LUT_SIZE, 1, 0, gl.RGB, gl.FLOAT, buildTintTable())
-    this.environment = target(gl, 1024, 1024)
-    const bake = new Program(gl, ENVIRONMENT_SHADER)
-    this.into(this.environment, 1024, 1024, () => this.quad(bake, { x: 0, y: 0, w: 1024, h: 1024 }, {}))
+    this.environment = this.bakeEnvironment(2048, 1024)
   }
 
-  layout(width: number, height: number, layout: BenchLayout, slab: Rect): void {
+  layout(width: number, height: number, layout: BenchLayout): void {
     const { gl } = this
-    this.ratio = Math.min(devicePixelRatio || 1, 1.6)
+    this.ratio = Math.min(devicePixelRatio || 1, MAX_RATIO)
     this.canvas.width = Math.round(width * this.ratio)
     this.canvas.height = Math.round(height * this.ratio)
     this.view = camera(width, height, BENCH_TILT)
-    for (const t of [this.bench, this.wall, ...[...this.sprites.values()].flatMap((s) => [s.object, s.shadow])]) {
-      if (t) release(gl, t)
+    for (const t of this.grounds.values()) release(gl, t)
+    for (const s of [...this.rested.values(), ...this.carried.values()]) {
+      release(gl, s.object)
+      release(gl, s.shadow)
     }
-    this.bench = this.paintGround(layout, slab, 0)
-    this.wall = this.paintGround(layout, slab, 1)
-    this.sprites = new Map(TOOLS.map((tool) => [tool, this.paintTool(tool, layout)]))
+    this.grounds = new Map([
+      ['bench', this.paintGround(layout, 0)],
+      ['gallery', this.paintGround(layout, 1)],
+      ['window', this.paintWindow()],
+    ])
+    this.rested = new Map(PROPS.map((prop) => [prop, this.paintProp(prop, layout, layout.slots[prop].turn)]))
+    this.carried = new Map(PROPS.map((prop) => [prop, this.paintProp(prop, layout, 0)]))
   }
 
-  background(kind: 'bench' | 'wall'): void {
-    const t = kind === 'bench' ? this.bench : this.wall
+  ground(kind: Ground, dim = 0): void {
+    const t = this.grounds.get(kind)
     if (!t) return
     this.toScreen()
-    this.blit(t.texture, { x: 0, y: 0, w: this.view.width, h: this.view.height }, 1)
+    this.blit(t.texture, { x: 0, y: 0, w: this.view.width, h: this.view.height }, 1, 1 - 0.3 * dim)
   }
 
-  fittings(cells: Rect[], hung: number): void {
+  shadow(rect: Rect, lift: number): void {
     this.toScreen()
-    for (const [i, cell] of cells.entries()) {
-      const reach = cell.w * 0.22
-      this.quad(this.programs.fitting, { x: cell.x - reach, y: cell.y - reach, w: cell.w + reach * 2, h: cell.h + reach * 2 }, {
-        uCell: [cell.x, cell.y, cell.w, cell.h],
-        uHung: i < hung ? 1 : 0,
+    const reach = 26 + lift * 1.6
+    for (const [drop, blur, strength] of [[10 + lift, 24 + lift, 0.5], [3 + lift * 0.2, 6 + lift * 0.3, 0.55]]) {
+      const cast = [rect.x + drop * 0.8, rect.y + drop, rect.w, rect.h]
+      this.quad(this.programs.shadow, { x: cast[0] - reach, y: cast[1] - reach, w: rect.w + reach * 2, h: rect.h + reach * 2 }, {
+        uCast: cast,
+        uBlur: blur,
+        uStrength: strength,
       })
     }
   }
 
-  tool(tool: Tool, held: Held | null): void {
-    const sprite = this.sprites.get(tool)
+  nail(x: number, y: number, hung: number, lit: number): void {
+    this.toScreen()
+    const size = hung || lit ? 90 : 40
+    this.quad(this.programs.nail, { x: x - size, y: y - size * 0.4, w: size * 2, h: size * 1.8 }, {
+      uAt: [x, y],
+      uSize: hung || 60,
+      uHung: hung ? 1 : 0,
+      uLit: lit,
+    })
+  }
+
+  prop(prop: Prop, held: Held | null, { dim = 0, raised = false, inked = false }): void {
+    const sprite = (held ? this.carried : this.rested).get(prop)
     if (!sprite) return
     this.toScreen()
     const { rect, tip } = sprite
+    const tone = 1 - 0.3 * dim
     if (!held) {
-      this.blit(sprite.shadow.texture, rect, 1)
-      this.blit(sprite.object.texture, rect, 1)
+      const lift = raised ? 9 : 0
+      this.blit(sprite.shadow.texture, { ...rect, x: rect.x + lift * 0.7, y: rect.y + lift * 0.8 }, raised ? 0.75 : 1, 1)
+      this.blit(sprite.object.texture, { ...rect, y: rect.y - lift }, 1, inked ? tone * 0.55 : raised ? tone * 1.12 : tone)
       return
     }
     const x = held.tip[0] - tip[0]
@@ -135,9 +163,22 @@ export class Scene implements Stage {
     const blur = held.height * 0.16
     for (const [dx, dy] of [[0, 0], [1, 0], [-1, 0], [0, 1], [0, -1]]) {
       const offset = { x: x + held.height * 0.55 + dx * blur, y: y + held.height * 0.65 + dy * blur }
-      this.blit(sprite.shadow.texture, { ...rect, ...offset }, 0.11)
+      this.blit(sprite.shadow.texture, { ...rect, ...offset }, 0.11, 1)
     }
-    this.blit(sprite.object.texture, { ...rect, x, y }, 1)
+    this.blit(sprite.object.texture, { ...rect, x, y }, 1, tone)
+  }
+
+  reflect(prop: Prop, held: Held, plate: Rect): void {
+    const sprite = this.carried.get(prop)
+    if (!sprite) return
+    this.toScreen()
+    const { rect, tip } = sprite
+    const x = held.tip[0] - tip[0]
+    const axis = held.tip[1] + held.height * 0.9
+    const y = 2 * axis - (held.tip[1] - tip[1]) - rect.h
+    for (const [dy, alpha] of [[0, 0.11], [5, 0.06], [-5, 0.06]]) {
+      this.blit(sprite.object.texture, { ...rect, x, y: y + dy }, alpha, 1, 0, plate)
+    }
   }
 
   plate(handle: PlateHandle, view: PlateView): void {
@@ -145,9 +186,18 @@ export class Scene implements Stage {
     this.drawPlate(handle as PlateTextures, view, this.view.width, this.view.height, this.ratio)
   }
 
+  glow(at: [number, number], radius: number, strength: number): void {
+    this.toScreen()
+    this.quad(this.programs.glow, { x: at[0] - radius, y: at[1] - radius, w: radius * 2, h: radius * 2 }, {
+      uAt: at,
+      uRadius: radius,
+      uStrength: strength,
+    })
+  }
+
   flame(nozzle: [number, number], contact: [number, number], time: number, pressure: number, scale: number, flicker: number): void {
     this.toScreen()
-    const pad = 40 * scale
+    const pad = 180 * scale
     const rect = {
       x: Math.min(nozzle[0], contact[0]) - pad,
       y: Math.min(nozzle[1], contact[1]) - pad,
@@ -171,13 +221,17 @@ export class Scene implements Stage {
       gl.texImage2D(gl.TEXTURE_2D, 0, internal, width, height, 0, format, type, null)
       return t
     }
+    const cover = make(gl.LINEAR, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE)
+    gl.generateMipmap(gl.TEXTURE_2D)
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR)
     return {
       width,
       height,
       thickness: make(gl.LINEAR, gl.R16F, gl.RED, gl.FLOAT),
       rise: make(gl.LINEAR, gl.R16F, gl.RED, gl.FLOAT),
-      cover: make(gl.LINEAR, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE),
-      grain: make(gl.NEAREST, gl.R8, gl.RED, gl.UNSIGNED_BYTE),
+      cover,
+      grain: make(gl.LINEAR, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE),
+      order: make(gl.NEAREST, gl.R8, gl.RED, gl.UNSIGNED_BYTE),
       filled: null,
       touched: emptyBox(),
     }
@@ -185,7 +239,7 @@ export class Scene implements Stage {
 
   discard(handle: PlateHandle): void {
     const t = handle as PlateTextures
-    for (const each of [t.thickness, t.rise, t.cover, t.grain]) this.gl.deleteTexture(each)
+    for (const each of [t.thickness, t.rise, t.cover, t.grain, t.order]) this.gl.deleteTexture(each)
   }
 
   upload(handle: PlateHandle, plate: Plate): void {
@@ -215,8 +269,8 @@ export class Scene implements Stage {
       gl.pixelStorei(gl.UNPACK_ROW_LENGTH, 0)
     }
     t.touched = { ...heat.box }
-    if (full || plate.changed.cover) this.write(t.cover, t, gl.RGBA, gl.UNSIGNED_BYTE, splitCover(plate.cover))
-    if (full || plate.changed.grain) this.write(t.grain, t, gl.RED, gl.UNSIGNED_BYTE, plate.grain)
+    if (full || plate.changed.cover) this.writeCover(t, plate.cover)
+    if (full || plate.changed.grain) this.write(t.grain, t, gl.RGBA, gl.UNSIGNED_BYTE, packGrain(plate.grain))
     t.filled = plate
     plate.changed.cover = false
     plate.changed.grain = false
@@ -236,8 +290,9 @@ export class Scene implements Stage {
       }
     }
     this.write(t.rise, t, gl.RED, gl.FLOAT, heat)
-    this.write(t.cover, t, gl.RGBA, gl.UNSIGNED_BYTE, splitCover(snapshot.cover))
-    this.write(t.grain, t, gl.RED, gl.UNSIGNED_BYTE, snapshot.grain)
+    this.writeCover(t, snapshot.cover)
+    this.write(t.grain, t, gl.RGBA, gl.UNSIGNED_BYTE, packGrain(snapshot.grain))
+    this.write(t.order, t, gl.RED, gl.UNSIGNED_BYTE, snapshot.order ?? new Uint8Array(t.width * t.height))
   }
 
   picture(handle: PlateHandle, longSide: number): HTMLCanvasElement {
@@ -248,7 +303,7 @@ export class Scene implements Stage {
     const offscreen = target(this.gl, width, height)
     const rect = { x: 0, y: 0, w: width, h: height }
     this.into(offscreen, width, height, () =>
-      this.drawPlate(textures, { rect, depth: 0, tilt: 0, lean: [0, 0], window: [0, 0], time: 0 }, width, height, 1),
+      this.drawPlate(textures, { rect, depth: 0, tilt: 0, lean: [0, 0], time: 0 }, width, height, 1),
     )
     const pixels = new Uint8ClampedArray(width * height * 4)
     this.gl.bindFramebuffer(this.gl.FRAMEBUFFER, offscreen.framebuffer)
@@ -270,21 +325,36 @@ export class Scene implements Stage {
     this.gl.finish()
   }
 
+  private bakeEnvironment(width: number, height: number): Target {
+    const { gl } = this
+    const handle = texture(gl, gl.LINEAR)
+    gl.texStorage2D(gl.TEXTURE_2D, Math.log2(width) + 1, gl.RGBA8, width, height)
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.REPEAT)
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR)
+    const framebuffer = gl.createFramebuffer()!
+    gl.bindFramebuffer(gl.FRAMEBUFFER, framebuffer)
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, handle, 0)
+    const baked = { framebuffer, texture: handle, width, height }
+    const bake = new Program(gl, ENVIRONMENT_SHADER)
+    this.into(baked, width, height, () => this.quad(bake, { x: 0, y: 0, w: width, h: height }, {}))
+    gl.bindTexture(gl.TEXTURE_2D, handle)
+    gl.generateMipmap(gl.TEXTURE_2D)
+    return baked
+  }
+
   private drawPlate(t: PlateTextures, view: PlateView, width: number, height: number, ratio: number): void {
     const cam = camera(width, height, view.tilt)
     const { rect, depth } = view
-    const centre: [number, number] = [rect.x + rect.w / 2, rect.y + rect.h / 2]
-    const corners = [
-      planeToScreen(cam, rect.x, rect.y, depth),
-      planeToScreen(cam, rect.x + rect.w, rect.y, depth),
-      planeToScreen(cam, rect.x, rect.y + rect.h, depth),
-      planeToScreen(cam, rect.x + rect.w, rect.y + rect.h, depth),
-    ]
+    const corners = [depth, 0].flatMap((z) => [
+      planeToScreen(cam, rect.x, rect.y, z),
+      planeToScreen(cam, rect.x + rect.w, rect.y, z),
+      planeToScreen(cam, rect.x, rect.y + rect.h, z),
+      planeToScreen(cam, rect.x + rect.w, rect.y + rect.h, z),
+    ])
     const xs = corners.map((c) => c[0])
     const ys = corners.map((c) => c[1])
     const bounds = { x: Math.min(...xs) - 2, y: Math.min(...ys) - 2, w: Math.max(...xs) - Math.min(...xs) + 4, h: Math.max(...ys) - Math.min(...ys) + 4 }
-    const unit = Math.max(rect.w, rect.h)
-    const reflected = unit * 1.1 * Math.tan(view.tilt)
+    const light = reflection(view.lean)
     this.quad(
       this.programs.plate,
       bounds,
@@ -293,12 +363,14 @@ export class Scene implements Stage {
         uPlate: [rect.x, rect.y, rect.w, rect.h],
         uDepth: depth,
         uCells: [t.width, t.height],
-        uTilt: view.lean,
-        uWindow: [centre[0] - unit * 0.24 + view.window[0] * unit, centre[1] - unit * 0.17 - reflected + view.window[1] * unit],
+        uLight: [...light.shift, light.sheen],
         uBare: BARE_LINEAR,
         uDrop: view.drop ?? [0, 0, 0, 0],
+        uFlame: view.flame ?? [0, 0, 0],
         uTime: view.time,
         uThermal: view.thermal ?? 0,
+        uReplay: view.replay ?? -1,
+        uDim: view.dim ?? 0,
         uPixel: 0.8 / ratio,
       },
       (program) => {
@@ -308,19 +380,20 @@ export class Scene implements Stage {
         program.sampler('uGrain', 3, t.grain)
         program.sampler('uTint', 4, this.tint)
         program.sampler('uRoom', 5, this.environment.texture)
+        program.sampler('uOrder', 6, t.order)
       },
       [width, height],
     )
   }
 
-  private paintGround(layout: BenchLayout, slab: Rect, wall: number): Target {
+  private paintGround(layout: BenchLayout, kind: number): Target {
     const { width, height, distance, tilt } = this.view
     const t = target(this.gl, this.canvas.width, this.canvas.height)
     const u = layout.unit
     const rings = [
-      [layout.plate.x + layout.plate.w * 1.02, layout.plate.y + layout.plate.h * 0.93, 58, 0.8],
-      [layout.plate.x * 0.55, height * 0.83, 46, layout.narrow ? 0 : 0.65],
-      [width * 0.93, height * 0.1, 70, layout.narrow ? 0 : 0.45],
+      [layout.plate.x + layout.plate.w * 1.04, layout.plate.y + layout.plate.h * 0.97, 70, 0.9],
+      [layout.slots.torch.x, layout.slots.torch.y + 30 * u, 92, layout.narrow ? 0 : 0.8],
+      [width * 0.95, height * 0.22, 60, layout.narrow ? 0 : 0.55],
     ].map(([x, y, r, strength]) => {
       const [wx, wy] = screenToPlane(this.view, x, y, 0)
       return [wx / u, wy / u, r, strength]
@@ -328,25 +401,33 @@ export class Scene implements Stage {
     this.into(t, width, height, () =>
       this.quad(this.programs.bench, { x: 0, y: 0, w: width, h: height }, {
         uCamera: [width, height, distance, tilt],
-        uSlab: [slab.x, slab.y, slab.w, slab.h],
-        uDepth: PLATE_DEPTH,
         'uRings[0]': rings[0],
         'uRings[1]': rings[1],
         'uRings[2]': rings[2],
         uUnit: layout.narrow ? 0.62 : u,
-        uWall: wall,
+        uWall: layout.wall.h,
+        uKind: kind,
       }, undefined, [width, height]),
     )
     return t
   }
 
-  private paintTool(tool: Tool, layout: BenchLayout): Sprite {
+  private paintWindow(): Target {
+    const { width, height } = this.view
+    const t = target(this.gl, this.canvas.width, this.canvas.height)
+    this.into(t, width, height, () =>
+      this.quad(this.programs.view, { x: 0, y: 0, w: width, h: height }, { uCamera: [width, height, 0, 0] }, (program) => program.sampler('uImage', 0, this.environment.texture), [width, height]),
+    )
+    return t
+  }
+
+  private paintProp(prop: Prop, layout: BenchLayout, turn: number): Sprite {
     const { width, height, distance, tilt } = this.view
-    const slot = layout.slots[tool]
+    const slot = layout.slots[prop]
     const s = slot.scale
     const rect = { x: slot.x - 130 * s, y: slot.y - 120 * s, w: 280 * s, h: 250 * s }
     const centre = screenToPlane(this.view, slot.x, slot.y, 0)
-    const tipLocal = TIPS[tool]!
+    const tipLocal = TIPS[prop]
     const tipScreen = planeToScreen(this.view, centre[0] + tipLocal[0] * s, centre[1] + tipLocal[1] * s, tipLocal[2] * s)
     const paint = (shadow: number) => {
       const t = target(this.gl, Math.ceil(rect.w * this.ratio), Math.ceil(rect.h * this.ratio))
@@ -359,10 +440,11 @@ export class Scene implements Stage {
         uRect: [0, 0, rect.w, rect.h],
         uViewport: [rect.w, rect.h],
         uCamera: [width, height, distance, tilt],
-        uKind: TOOLS.indexOf(tool),
+        uKind: PROPS.indexOf(prop),
         uCentre: centre,
         uScale: s,
         uShadow: shadow,
+        uTurn: turn,
         uOrigin: [rect.x, rect.y],
       })
       this.gl.drawArrays(this.gl.TRIANGLE_STRIP, 0, 4)
@@ -372,8 +454,13 @@ export class Scene implements Stage {
     return { object: paint(0), shadow: paint(1), rect, tip: [tipScreen[0] - rect.x, tipScreen[1] - rect.y] }
   }
 
-  private blit(image: WebGLTexture, rect: Rect, alpha: number): void {
-    this.quad(this.programs.sprite, rect, { uFlip: 1, uAlpha: alpha }, (program) => program.sampler('uImage', 0, image))
+  private blit(image: WebGLTexture, rect: Rect, alpha: number, tone: number, flip = 1, clip?: Rect): void {
+    this.quad(this.programs.sprite, rect, {
+      uFlip: flip,
+      uAlpha: alpha,
+      uTone: tone,
+      uClip: clip ? [clip.x, clip.y, clip.w, clip.h] : [0, 0, 0, 0],
+    }, (program) => program.sampler('uImage', 0, image))
   }
 
   private toScreen(): void {
@@ -406,6 +493,11 @@ export class Scene implements Stage {
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4)
   }
 
+  private writeCover(t: PlateTextures, cover: Uint8Array): void {
+    this.write(t.cover, t, this.gl.RGBA, this.gl.UNSIGNED_BYTE, splitCover(cover))
+    this.gl.generateMipmap(this.gl.TEXTURE_2D)
+  }
+
   private write(handle: WebGLTexture, t: PlateTextures, format: number, type: number, data: ArrayBufferView): void {
     this.gl.bindTexture(this.gl.TEXTURE_2D, handle)
     this.gl.texSubImage2D(this.gl.TEXTURE_2D, 0, 0, 0, t.width, t.height, format, type, data)
@@ -415,5 +507,16 @@ export class Scene implements Stage {
 export function splitCover(cover: Uint8Array): Uint8Array {
   const out = new Uint8Array(cover.length * 4)
   for (let i = 0; i < cover.length; i++) if (cover[i]) out[i * 4 + cover[i] - 1] = 255
+  return out
+}
+
+const GRAIN = Array.from({ length: 256 }, (_, stored) => {
+  const twice = (Math.max(stored - 1, 0) / 254) * Math.PI * 2
+  return [Math.round(127.5 + 127 * Math.cos(twice)), Math.round(127.5 + 127 * Math.sin(twice)), stored ? 255 : 0, 255]
+})
+
+export function packGrain(grain: Uint8Array): Uint8Array {
+  const out = new Uint8Array(grain.length * 4)
+  for (let i = 0; i < grain.length; i++) out.set(GRAIN[grain[i]], i * 4)
   return out
 }

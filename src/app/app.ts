@@ -5,13 +5,13 @@ import { BENCH_TILT, PLATE_DEPTH, Scene, benchPlate } from '../render/scene'
 import type { PlateHandle, PlateView, Stage } from '../render/stage'
 import { decode, snapshot, type Snapshot } from '../sim/codec'
 import { newDrop, stepDrop, dropState, type Drop } from '../sim/drop'
-import { Cover, Plate, STEP, engraveFirstGroove, type Point } from '../sim/plate'
+import { Cover, Plate, STEP, engraveFirstGroove, turnPlate, type Point } from '../sim/plate'
 import { Sound } from './audio'
 import { follow, rest, type Spring } from './spring'
-import { TOOLS, TOOL_LABELS, benchLayout, fit, isNarrow, plateBox, type BenchLayout, type Rect, type Tool } from './layout'
+import { PROPS, TOOLS, TOOL_LABELS, benchLayout, fit, isNarrow, plateBox, type BenchLayout, type Rect, type Tool } from './layout'
 import { HEAT_SCALE, Recorder } from './replay'
 import { RACK_CAPACITY, loadRack, restore, saveRack } from './storage'
-import { brassTag } from './tags'
+import { control, type Control } from './tags'
 
 type Room = 'bench' | 'lifted' | 'rack'
 
@@ -23,7 +23,16 @@ interface Sample {
 const SAMPLES: Sample[] = samplesJson.map((s) => ({ name: s.name, plate: decode(s) }))
 const TOUCH_OFFSET = 56
 const REPLAY_SECONDS = 9
-const RADIUS = { rag: 34, stone: 26, clay: 15, sinkWidth: 52, sinkHeight: 16 }
+const GALLERY_REPLAY_SECONDS = 7
+const EDGE = { inner: 12, outer: 20 }
+const DRAG_THRESHOLD = 8
+const RADIUS = { rag: 34, stone: 30, clay: 15, sinkWidth: 52, sinkHeight: 16 }
+
+interface Drag {
+  from: Point
+  by: Point
+  moved: boolean
+}
 
 export class App {
   private readonly scene: Stage
@@ -58,6 +67,14 @@ export class App {
   private owed = 0
   private time = 0
   private dirty = true
+  private drag: Drag | null = null
+  private selected: number | null = null
+  private selectedFor = 0
+  private scroll = 0
+  private panning: { from: number; scroll: number; moved: boolean } | null = null
+  private dim = 0
+  private noteTimer = 0
+  private over: 'edge' | 'wall' | null = null
   readonly frames: number[] = []
   readonly work: number[] = []
 
@@ -65,6 +82,7 @@ export class App {
     private readonly canvas: HTMLCanvasElement,
     private readonly tags: HTMLElement,
     private readonly status: HTMLElement,
+    private readonly note: HTMLElement,
   ) {
     const scene: Stage = Scene.create(canvas) ?? new Flat(canvas)
     this.scene = scene
@@ -78,6 +96,7 @@ export class App {
     this.cursor = { x: this.layout.plate.x + this.layout.plate.w * 0.45, y: this.layout.plate.y + this.layout.plate.h * 0.5 }
     this.flame = rest(this.cursor.x, this.cursor.y)
     Object.assign(window, { pavonado: this.probe() })
+    this.say('Hold the flame on the steel', 9000)
     requestAnimationFrame(this.tick)
   }
 
@@ -126,83 +145,111 @@ export class App {
   private resize = (): void => {
     const width = innerWidth
     const height = innerHeight
+    this.turnToFit(isNarrow(width, height))
     const aspect = this.plate.width / this.plate.height
     this.layout = benchLayout(width, height, aspect, this.reference !== null)
     this.slab = benchPlate(this.layout.plate, width, height)
-    this.scene.layout(width, height, this.layout, this.slab)
-    this.buildTags()
+    this.scene.layout(width, height, this.layout)
+    this.buildControls()
     this.dirty = true
   }
 
-  private buildTags(): void {
-    this.tags.replaceChildren()
-    const { layout } = this
-    const nav = (i: number, text: string, label: string, run: () => void, pressed?: boolean) =>
-      this.button(layout.nav[i], text, label, run, pressed)
-    if (this.room === 'bench') {
-      nav(0, 'HANG', 'Hang this plate on the rack and take a fresh one (H)', () => this.hangCurrent())
-      nav(1, 'LIFT', 'Lift the plate to the window (L)', () => this.lift())
-      nav(2, 'RACK', 'Open the wall rack and samples (W)', () => this.go('rack'))
-      nav(3, this.sound.muted ? 'MUTED' : 'SOUND', 'Toggle sound (M)', () => this.toggleSound(), !this.sound.muted)
-      TOOLS.forEach((tool, i) => {
-        const slot = layout.slots[tool]
-        const label = `${TOOL_LABELS[tool]} (${i + 1})`
-        const choose = () => this.choose(tool)
-        const pressed = tool === this.tool
-        this.button(slot.tag, TOOL_LABELS[tool], label, choose, pressed)
-        const hit = this.button(slot.hit, '', label, choose)
-        hit.tabIndex = -1
-        hit.setAttribute('aria-hidden', 'true')
-      })
-    } else if (this.room === 'lifted') {
-      nav(0, 'BACK', 'Back to the bench (Escape)', () => this.go('bench'))
-      nav(1, 'EXPORT', 'Save a PNG of this plate (E)', () => this.export())
-      if (this.viewing) {
-        if (this.viewing.saved !== null) {
-          nav(2, 'TO BENCH', 'Put this plate back on the bench', () => this.takeDown(this.viewing!.saved!))
-          nav(3, 'DISCARD', 'Remove this plate from the rack', () => this.discard(this.viewing!.saved!))
-        }
-      } else {
-        nav(2, 'REPLAY', 'Replay the heat of this session (R)', () => this.startReplay())
-        nav(3, this.sound.muted ? 'MUTED' : 'SOUND', 'Toggle sound (M)', () => this.toggleSound(), !this.sound.muted)
-      }
-    } else {
-      nav(0, 'BACK', 'Back to the bench (Escape)', () => this.go('bench'))
-      this.rackCells().forEach((cell, i) => {
-        const sample = i < SAMPLES.length
-        const saved = i - SAMPLES.length
-        if (!sample && saved >= this.rack.length) return
-        const open = sample ? () => this.compare(i) : () => this.view(saved)
-        const name = sample ? SAMPLES[i].name : `PLATE ${saved + 1}`
-        const label = sample ? `Hang the ${name} sample beside your plate` : `Look at saved plate ${saved + 1}`
-        const tagWidth = Math.min(cell.w, 140)
-        this.button({ x: cell.x + (cell.w - tagWidth) / 2, y: cell.y + cell.h + 8, w: tagWidth, h: layout.narrow ? 24 : 30 }, name, label, open)
-        const hit = this.button(cell, '', label, open)
-        hit.tabIndex = -1
-        hit.setAttribute('aria-hidden', 'true')
-      })
-    }
-    if (this.room === 'bench' && this.reference !== null) {
-      const { reference } = layout
-      const name = SAMPLES[this.reference].name
-      this.button(reference, '', `Take down the ${name} sample`, () => this.compare(null))
-      if (!layout.narrow) {
-        this.button({ x: reference.x + reference.w / 2 - 62, y: reference.y + reference.h + 6, w: 124, h: 24 }, name, `Take down the ${name} sample`, () => this.compare(null)).tabIndex = -1
-      }
-    }
+  private turnToFit(portrait: boolean): void {
+    const { width, height } = this.plate
+    const turns = portrait && width > height ? 1 : !portrait && height > width ? 3 : 0
+    if (!turns) return
+    let plate = this.plate
+    for (let i = 0; i < turns; i++) plate = turnPlate(plate)
+    this.scene.discard(this.textures)
+    this.plate = plate
+    this.textures = this.scene.textures(plate.width, plate.height)
+    this.drop = null
+    this.recorder.clear()
   }
 
-  private button(rect: Rect, text: string, label: string, run: () => void, pressed?: boolean): HTMLButtonElement {
-    const button = document.createElement('button')
-    button.type = 'button'
-    button.setAttribute('aria-label', label)
-    button.title = label
-    if (pressed !== undefined) button.setAttribute('aria-pressed', String(pressed))
-    Object.assign(button.style, { left: `${rect.x}px`, top: `${rect.y}px`, width: `${rect.w}px`, height: `${rect.h}px` })
-    if (text) button.append(brassTag(text, rect.w, rect.h, pressed === true))
-    button.addEventListener('click', run)
-    this.tags.append(button)
-    return button
+  private buildControls(): void {
+    this.tags.replaceChildren()
+    this.tags.dataset.room = this.room
+    const { layout } = this
+    const add = (spec: Control) => {
+      const button = control(spec)
+      this.tags.append(button)
+      return button
+    }
+    if (this.room === 'bench') {
+      TOOLS.forEach((tool, i) => {
+        const slot = layout.slots[tool]
+        add({ rect: slot.hit, tag: slot.tag, text: `${TOOL_LABELS[tool]} · ${i + 1}`, label: `${TOOL_LABELS[tool]} (${i + 1})`, pressed: tool === this.tool, run: () => this.choose(tool) })
+      })
+      const bell = layout.slots.bell
+      add({ rect: bell.hit, tag: bell.tag, text: this.sound.muted ? 'Ring for sound · M' : 'Hush · M', label: 'Toggle sound (M)', pressed: !this.sound.muted, run: () => this.toggleSound() })
+      add({ rect: { x: 0, y: 0, w: layout.wall.w, h: layout.wall.h }, label: 'Open the wall rack (W)', run: () => this.go('rack'), tag: { x: layout.wall.w - 170, y: layout.wall.h / 2 - 11, w: 160, h: 22 }, text: layout.narrow ? '' : 'The wall · W' })
+      const { plate } = layout
+      add({ rect: { x: plate.x, y: plate.y + plate.h - 4, w: plate.w, h: 14 }, keysOnly: true, label: 'Lift the plate to the window (L)', run: () => this.lift() })
+      add({ rect: { x: plate.x, y: plate.y - 7, w: plate.w, h: 14 }, keysOnly: true, label: 'Hang this plate on the wall and take a fresh one (H)', run: () => this.hangCurrent() })
+      if (this.reference !== null) {
+        const { reference } = layout
+        const name = SAMPLES[this.reference].name
+        add({ rect: reference, tag: { x: reference.x + reference.w / 2 - 80, y: reference.y + reference.h - 26, w: 160, h: 22 }, text: `Take down ${name.toLowerCase()}`, label: `Take down the ${name} sample`, run: () => this.compare(null) })
+      }
+      return
+    }
+    const words: [string, string, () => void][] = []
+    if (this.room === 'rack') words.push(['Back to the bench', 'Back to the bench (Escape)', () => this.go('bench')])
+    else if (this.viewing) {
+      words.push(['Back', 'Back to the bench (Escape)', () => this.go('bench')])
+      words.push(['Keep a picture', 'Save a PNG of this plate (E)', () => this.export()])
+      const { saved } = this.viewing
+      if (saved !== null) {
+        words.push(['Onto the bench', 'Put this plate back on the bench', () => this.takeDown(saved)])
+        words.push(['Melt it down', 'Remove this plate from the rack', () => this.discard(saved)])
+      }
+    } else {
+      words.push(['Set it down', 'Back to the bench (Escape)', () => this.go('bench')])
+      words.push(['Replay the heat', 'Replay the heat of this session (R)', () => this.startReplay()])
+      words.push(['Keep a picture', 'Save a PNG of this plate (E)', () => this.export()])
+    }
+    const wide = Math.min(160, (innerWidth - 16) / words.length)
+    words.forEach(([text, label, run], i) =>
+      add({ rect: { x: innerWidth / 2 + (i - words.length / 2) * wide, y: innerHeight - 34, w: wide, h: 28 }, text, label, run }),
+    )
+    if (this.room === 'rack') this.placeGallery(add)
+  }
+
+  private placeGallery(add: (spec: Control) => HTMLButtonElement): void {
+    this.gallery().forEach(({ rect, sample, saved }, i) => {
+      const name = sample !== null ? SAMPLES[sample].name : `Plate ${saved! + 1}`
+      const label = sample !== null ? `Hang the ${name} sample beside your plate` : `Look at saved plate ${saved! + 1}`
+      const button = add({
+        rect,
+        label,
+        keysOnly: true,
+        run: () => this.open(i),
+        focus: (on) => on && this.select(i),
+      })
+      button.addEventListener('focus', () => this.reveal(i))
+    })
+  }
+
+  private open(index: number): void {
+    const item = this.gallery()[index]
+    if (!item) return
+    if (item.sample !== null) this.compare(item.sample)
+    else this.view(item.saved!)
+  }
+
+  private select(index: number | null): void {
+    if (index === this.selected) return
+    this.selected = index
+    this.selectedFor = 0
+    this.dirty = true
+  }
+
+  private say(message: string, milliseconds = 3200): void {
+    this.note.textContent = message
+    this.note.classList.add('shown')
+    clearTimeout(this.noteTimer)
+    this.noteTimer = window.setTimeout(() => this.note.classList.remove('shown'), milliseconds)
   }
 
   private announce(message: string): void {
@@ -212,10 +259,18 @@ export class App {
   private go(room: Room): void {
     this.room = room
     this.active = false
+    this.drag = null
+    this.over = null
+    this.panning = null
+    this.scroll = 0
+    this.selected = null
+    this.selectedFor = 0
+    this.note.classList.remove('shown')
+    this.canvas.style.cursor = ''
     this.stopReplay()
     if (room !== 'lifted') this.viewing = null
     this.lean = this.leanTarget = [0, 0]
-    this.buildTags()
+    this.buildControls()
     this.dirty = true
     this.announce(room === 'bench' ? 'At the bench' : room === 'lifted' ? 'Plate lifted to the window' : 'Wall rack')
   }
@@ -229,15 +284,17 @@ export class App {
 
   private choose(tool: Tool): void {
     this.tool = tool
-    this.buildTags()
+    this.buildControls()
     this.dirty = true
     this.announce(`${TOOL_LABELS[tool]} in hand`)
     this.canvas.focus({ preventScroll: true })
+    if (this.layout.narrow) this.say(TOOL_LABELS[tool], 1400)
   }
 
   private toggleSound(): void {
     this.sound.toggle()
-    this.buildTags()
+    this.buildControls()
+    this.dirty = true
   }
 
   private compare(sample: number | null): void {
@@ -251,6 +308,7 @@ export class App {
   private hangCurrent(): void {
     if (!hasWork(this.plate)) {
       this.announce('This plate is still bare')
+      this.say('This plate is still bare')
       return
     }
     if (this.rack.length >= RACK_CAPACITY) {
@@ -267,6 +325,7 @@ export class App {
     this.hung.push(this.hang(shot))
     this.replacePlate(freshPlate(this.plate.width / this.plate.height))
     this.announce('Plate hung on the rack. Fresh plate on the bench.')
+    this.say('Hung on the wall. Fresh steel.')
   }
 
   private replacePlate(plate: Plate): void {
@@ -316,11 +375,15 @@ export class App {
       link.click()
       setTimeout(() => URL.revokeObjectURL(link.href), 4000)
       this.announce('PNG saved')
+      this.say('PNG saved')
     }, 'image/png')
   }
 
   private startReplay(): void {
-    if (this.recorder.frames.length < 2) return this.announce('Nothing to replay yet')
+    if (this.recorder.frames.length < 2) {
+      this.say('Nothing to replay yet')
+      return this.announce('Nothing to replay yet')
+    }
     this.stopReplay()
     const { width, height } = this.recorder.frames[0].plate
     this.replay = { textures: this.scene.textures(width, height), elapsed: 0, frame: -1 }
@@ -346,10 +409,15 @@ export class App {
     })
     this.canvas.addEventListener('pointerdown', this.pointerDown)
     this.canvas.addEventListener('pointermove', this.pointerMove)
-    this.canvas.addEventListener('pointerup', () => this.release())
-    this.canvas.addEventListener('pointercancel', () => this.release())
+    this.canvas.addEventListener('pointerup', this.pointerUp)
+    this.canvas.addEventListener('pointercancel', () => {
+      this.drag = this.panning = null
+      this.release()
+    })
     this.canvas.addEventListener('pointerleave', () => (this.hovering = false))
     this.canvas.addEventListener('contextmenu', (e) => e.preventDefault())
+    addEventListener('wheel', (e) => this.room === 'rack' && this.pan(this.scroll + e.deltaX + e.deltaY), { passive: true })
+    addEventListener('pointerdown', () => document.body.classList.remove('keyboard'))
     addEventListener('deviceorientation', (e) => {
       if (e.gamma === null || e.beta === null) return
       this.leanTarget = [clamp(e.gamma / 35, -1, 1), clamp((e.beta - 40) / 35, -1, 1)]
@@ -358,6 +426,7 @@ export class App {
 
   private keyDown = (e: KeyboardEvent): void => {
     if (e.metaKey || e.ctrlKey || e.altKey) return
+    if (e.key === 'Tab') document.body.classList.add('keyboard')
     const onButton = e.target instanceof HTMLButtonElement
     const key = e.key.toLowerCase()
     if ((e.key === ' ' || e.key === 'Enter') && !onButton) {
@@ -396,29 +465,86 @@ export class App {
       this.pointerMove(e)
       return
     }
-    if (this.room !== 'bench') return
+    if (this.room === 'rack') {
+      this.panning = { from: this.layout.narrow ? e.clientY : e.clientX, scroll: this.scroll, moved: false }
+      this.select(this.pick(e.clientX, e.clientY))
+      return
+    }
+    if (this.onEdge(e.clientX, e.clientY)) {
+      this.drag = { from: { x: e.clientX, y: e.clientY }, by: { x: 0, y: 0 }, moved: false }
+      return
+    }
     this.flame = rest(this.cursor.x, this.cursor.y)
     if (this.overPlate(this.cursor)) this.press()
   }
 
   private pointerMove = (e: PointerEvent): void => {
     this.hovering = true
+    this.dirty = true
     if (!this.active) this.offset = e.pointerType === 'touch' || this.layout.narrow ? TOUCH_OFFSET : 0
     this.cursor = { x: e.clientX, y: e.clientY - this.offset }
-    const { plate } = this.layout
-    const nx = (e.clientX - plate.x - plate.w / 2) / plate.w
-    const ny = (e.clientY - plate.y - plate.h / 2) / plate.h
-    if (this.room === 'lifted') {
-      this.leanTarget = [clamp((e.clientX / innerWidth - 0.5) * 2, -1, 1), clamp((e.clientY / innerHeight - 0.5) * 2, -1, 1)]
-    } else {
-      const reach = Math.max(Math.abs(nx), Math.abs(ny))
-      const weight = clamp((reach - 0.32) / 0.3, 0, 1)
-      this.leanTarget = [clamp(nx, -1, 1) * weight, clamp(ny, -1, 1) * weight]
+    const across = (e.clientX / innerWidth - 0.5) * 2
+    const down = (e.clientY / innerHeight - 0.5) * 2
+    if (this.drag) {
+      this.drag.by = { x: e.clientX - this.drag.from.x, y: e.clientY - this.drag.from.y }
+      this.drag.moved ||= Math.hypot(this.drag.by.x, this.drag.by.y) > DRAG_THRESHOLD
+      this.canvas.style.cursor = 'grabbing'
+      return
     }
+    if (this.room === 'rack') {
+      this.leanTarget = [clamp(across, -1, 1), clamp(down, -1, 1)]
+      if (this.panning) {
+        const along = (this.layout.narrow ? e.clientY : e.clientX) - this.panning.from
+        this.panning.moved ||= Math.abs(along) > DRAG_THRESHOLD
+        if (this.panning.moved) this.pan(this.panning.scroll - along)
+      }
+      const picked = this.pick(e.clientX, e.clientY)
+      this.canvas.style.cursor = picked === null ? '' : 'pointer'
+      if (picked !== null) this.select(picked)
+      return
+    }
+    if (this.room === 'lifted') {
+      this.leanTarget = [clamp(across, -1, 1), clamp(down, -1, 1)]
+      return
+    }
+    this.leanTarget = [clamp(across, -1, 1) * 0.45, clamp(down, -1, 1) * 0.3]
+    const over = !this.active && this.onEdge(e.clientX, e.clientY) ? 'edge' : null
+    if (over !== this.over) {
+      this.over = over
+      this.canvas.style.cursor = over ? 'grab' : ''
+      if (over) this.say('Tap the edge to lift it to the window, or drag it up to the wall', 4000)
+    }
+  }
+
+  private pointerUp = (e: PointerEvent): void => {
+    if (this.panning) {
+      const { moved } = this.panning
+      this.panning = null
+      const picked = this.pick(e.clientX, e.clientY)
+      if (!moved && picked !== null) this.open(picked)
+      return
+    }
+    if (this.drag) {
+      const { moved } = this.drag
+      this.drag = null
+      this.canvas.style.cursor = ''
+      this.dirty = true
+      if (!moved) this.lift()
+      else if (e.clientY < this.layout.wall.h + 36) this.hangCurrent()
+      return
+    }
+    this.release()
+  }
+
+  private onEdge(x: number, y: number): boolean {
+    const { plate } = this.layout
+    const core = { x: plate.x + EDGE.inner, y: plate.y + EDGE.inner, w: plate.w - EDGE.inner * 2, h: plate.h - EDGE.inner * 2 }
+    return inside(plate, x, y, EDGE.outer) && !inside(core, x, y)
   }
 
   private press(): void {
     this.active = true
+    this.note.classList.remove('shown')
     this.stroke = null
     const at = this.toCell(this.cursor)
     if (this.tool === 'brass') this.plate.toggleSink(at, RADIUS.sinkWidth, RADIUS.sinkHeight)
@@ -476,7 +602,7 @@ export class App {
         this.plate.paintClay(from, at, RADIUS.clay)
         break
       case 'stone':
-        this.plate.grind(at, RADIUS.stone, this.stroke && travelled > 0.2 ? this.strokeAngle : 0.8)
+        this.plate.grind(at, RADIUS.stone, this.stroke && travelled > 0.2 ? this.strokeAngle : 0.8, travelled > 0.2 ? 1 : 0.35)
         break
     }
     this.stroke = at
@@ -518,6 +644,14 @@ export class App {
     ]
     if (Math.hypot(next[0] - this.lean[0], next[1] - this.lean[1]) > 0.0004) this.dirty = true
     this.lean = next
+    const lit = flaming ? 1 : 0
+    const dim = this.reducedMotion.matches ? lit : this.dim + (lit - this.dim) * Math.min(1, seconds * 6)
+    if (Math.abs(dim - this.dim) > 0.002) this.dirty = true
+    this.dim = Math.abs(dim) < 0.004 ? 0 : dim
+    if (this.room === 'rack' && this.selected !== null) {
+      this.selectedFor += seconds
+      this.dirty = true
+    }
   }
 
   private tick = (now: number): void => {
@@ -538,7 +672,7 @@ export class App {
   }
 
   private draw(seconds: number): void {
-    const animated = this.pressure > 0 || this.hovering || this.drop !== null || this.replay !== null
+    const animated = this.pressure > 0 || this.drop !== null || this.replay !== null
     if (!this.dirty && !animated) return
     this.dirty = false
     if (this.room === 'bench') this.drawBench()
@@ -547,7 +681,7 @@ export class App {
   }
 
   private plateView(rect: Rect, extra: Partial<PlateView> = {}): PlateView {
-    return { rect, depth: 0, tilt: 0, lean: [0, 0], window: [0, 0], time: this.time, ...extra }
+    return { rect, depth: 0, tilt: 0, lean: this.lean, time: this.time, ...extra }
   }
 
   private dropUniform(rect: Rect): [number, number, number, number] | undefined {
@@ -556,54 +690,99 @@ export class App {
     return [this.drop.x * scale, this.drop.y * scale, this.drop.size * scale, this.reducedMotion.matches ? 0 : this.drop.agitation]
   }
 
-  private drawBench(): void {
+  private drawWall(dim: number): void {
     const { scene, layout } = this
-    scene.upload(this.textures, this.plate)
-    scene.background('bench')
-    scene.plate(this.textures, {
-      rect: this.slab,
-      depth: PLATE_DEPTH,
-      tilt: BENCH_TILT,
-      lean: [this.lean[0] * 0.25, this.lean[1] * 0.25],
-      window: [-this.lean[0] * 0.3, -this.lean[1] * 0.3],
-      time: this.time,
-      drop: this.dropUniform(this.slab),
+    const hung = [...this.samples, ...this.hung]
+    const target = this.drag?.moved ? Math.min(hung.length, layout.nails.length - 1) : -1
+    layout.nails.forEach((cell, i) => {
+      const textures = hung[i]
+      scene.nail(cell.x + cell.w / 2, cell.y - cell.w * 0.1, textures ? cell.w : 0, i === target ? 1 : 0)
+      if (!textures) return
+      const rect = fit(cell, textures.width / textures.height)
+      scene.shadow(rect, 0)
+      scene.plate(textures, this.plateView(rect, { dim }))
     })
+  }
+
+  private draggedSlab(): { rect: Rect; lift: number } {
+    if (!this.drag?.moved) return { rect: this.slab, lift: 0 }
+    const { by, from } = this.drag
+    const reach = Math.max(1, from.y - this.layout.wall.h)
+    const toward = clamp(-by.y / reach, 0, 1)
+    const scale = 1 - 0.72 * toward * toward
+    const w = this.slab.w * scale
+    const h = this.slab.h * scale
+    const held = { x: from.x + by.x, y: from.y + by.y }
+    const grabbed = { x: (from.x - this.slab.x) / this.slab.w, y: (from.y - this.slab.y) / this.slab.h }
+    return { rect: { x: held.x - grabbed.x * w, y: held.y - grabbed.y * h, w, h }, lift: 34 }
+  }
+
+  private drawBench(): void {
+    const { scene, layout, dim } = this
+    scene.upload(this.textures, this.plate)
+    scene.ground('bench', dim)
+    this.drawWall(dim)
+    const flameScale = layout.narrow ? 0.8 : Math.max(0.8, layout.unit * 1.25)
+    const contact: [number, number] = [this.flame.x, this.flame.y]
+    const nozzle: [number, number] = [contact[0] + 54 * flameScale, contact[1] - 50 * flameScale]
+    const flicker = this.reducedMotion.matches ? 0 : 1
+    const burning = this.pressure > 0 ? this.pressure * (0.92 + 0.08 * Math.sin(this.time * 23) * flicker) : 0
+    if (burning) scene.glow(contact, 520 * flameScale, burning)
     if (this.reference !== null) {
       const frame = fit(layout.reference, 1)
-      scene.plate(this.samples[this.reference], this.plateView(frame, { window: [-0.3 - this.lean[0] * 0.3, -0.36 - this.lean[1] * 0.3] }))
+      scene.shadow(frame, 4)
+      scene.plate(this.samples[this.reference], this.plateView(frame, { dim }))
     }
-    const onPlate = this.hovering && this.overPlate(this.cursor)
-    const flameScale = layout.narrow ? 0.72 : Math.max(0.7, layout.unit * 1.1)
-    const contact: [number, number] = [this.flame.x, this.flame.y]
-    const nozzle: [number, number] = [contact[0] + 50 * flameScale, contact[1] - 46 * flameScale]
-    for (const tool of TOOLS) if (tool !== this.tool) scene.tool(tool, null)
-    if (!onPlate) {
-      scene.tool(this.tool, null)
-      return
+    const onPlate = this.hovering && !this.drag && this.overPlate(this.cursor) && !this.over
+    for (const prop of PROPS) {
+      if (prop === 'bell') scene.prop(prop, null, { dim, inked: this.sound.muted })
+      else if (prop !== this.tool) scene.prop(prop, null, { dim })
+      else if (!onPlate) scene.prop(prop, null, { dim, raised: true })
     }
+    const { rect, lift } = this.draggedSlab()
+    const [x, y] = this.slabPoint(contact)
+    const shadowRect = lift ? rect : layout.plate
+    scene.shadow(shadowRect, lift)
+    scene.plate(this.textures, {
+      rect,
+      depth: PLATE_DEPTH,
+      tilt: BENCH_TILT,
+      lean: this.lean,
+      time: this.time,
+      drop: this.dropUniform(rect),
+      flame: burning ? [x - rect.x, y - rect.y, burning] : undefined,
+      dim,
+    })
+    if (burning) scene.glow(contact, 260 * flameScale, burning * 0.3)
+    if (!onPlate) return
     if (this.tool === 'torch') {
-      if (this.pressure > 0) scene.flame(nozzle, contact, this.time, this.pressure, flameScale, this.reducedMotion.matches ? 0 : 1)
-      scene.tool('torch', { tip: nozzle, height: 34 * flameScale })
+      const held = { tip: nozzle, height: 34 * flameScale }
+      scene.reflect('torch', held, layout.plate)
+      if (this.pressure > 0) scene.flame(nozzle, contact, this.time, this.pressure, flameScale, flicker)
+      scene.prop('torch', held, {})
     } else {
-      const tip: [number, number] = [this.cursor.x, this.cursor.y]
-      scene.tool(this.tool, { tip, height: this.active ? 6 : 30 })
+      const held = { tip: [this.cursor.x, this.cursor.y] as [number, number], height: this.active ? 6 : 30 }
+      scene.reflect(this.tool, held, layout.plate)
+      scene.prop(this.tool, held, {})
     }
   }
 
+  private slabPoint(at: [number, number]): [number, number] {
+    return screenToPlane(camera(innerWidth, innerHeight, BENCH_TILT), at[0], at[1], PLATE_DEPTH)
+  }
+
   private liftedRect(): Rect {
-    const margin = this.layout.narrow ? 12 : 56
-    const top = this.layout.narrow ? 60 : 36
-    const left = this.layout.narrow ? margin : 170 * this.layout.unit
-    const box = { x: left, y: top, w: innerWidth - left - margin, h: innerHeight - top - 36 }
+    const margin = this.layout.narrow ? 8 : 40
+    const box = { x: margin, y: 14, w: innerWidth - margin * 2, h: innerHeight - 58 }
     const textures = this.viewing?.textures ?? this.textures
     return fit(box, textures.width / textures.height)
   }
 
   private drawLifted(seconds: number): void {
     const rect = this.liftedRect()
-    const view = this.plateView(rect, { lean: this.lean, window: [-this.lean[0] * 0.55, -this.lean[1] * 0.55] })
-    this.scene.background('wall')
+    const view = this.plateView(rect)
+    this.scene.ground('window')
+    this.scene.shadow(rect, 22)
     if (this.replay) {
       const { frames } = this.recorder
       this.replay.elapsed += seconds
@@ -625,36 +804,69 @@ export class App {
     this.scene.plate(this.textures, { ...view, drop: this.dropUniform(rect) })
   }
 
-  private rackCells(): Rect[] {
+  private gallery(): { rect: Rect; textures: PlateHandle; sample: number | null; saved: number | null }[] {
+    const items = [
+      ...this.samples.map((textures, i) => ({ textures, sample: i as number | null, saved: null as number | null })),
+      ...this.hung.map((textures, i) => ({ textures, sample: null as number | null, saved: i as number | null })),
+    ]
     const narrow = this.layout.narrow
-    const columns = narrow ? 3 : 4
-    const rows = narrow ? 4 : 3
-    const top = narrow ? 66 : 48
-    const left = narrow ? 0 : 150 * this.layout.unit
-    const right = narrow ? 0 : 40 * this.layout.unit
-    const room = innerWidth - left - right
-    const pitch = (innerHeight - top - 12) / rows
-    const side = Math.min(room / columns - (narrow ? 14 : 48), pitch - (narrow ? 50 : 68))
-    const spread = Math.min(room, columns * (side + (narrow ? 14 : 110)))
-    const gap = spread / columns
-    return Array.from({ length: SAMPLES.length + RACK_CAPACITY }, (_, i) => {
-      const slot = i < SAMPLES.length ? i : i - SAMPLES.length + columns
-      const column = slot % columns
-      return {
-        x: left + (room - spread) / 2 + column * gap + (gap - side) / 2,
-        y: top + Math.floor(slot / columns) * pitch,
-        w: side,
-        h: side,
-      }
+    const size = narrow ? Math.min(innerWidth - 56, 330) : Math.min(innerHeight * 0.62, (innerWidth - 130) / 3.3)
+    const gap = narrow ? 40 : Math.max(28, size * 0.09)
+    const total = items.length * size + (items.length - 1) * gap
+    const start = narrow ? 34 : Math.max(48, (innerWidth - total) / 2)
+    return items.map((item, i) => {
+      const along = start + i * (size + gap) - this.scroll
+      const cell = narrow
+        ? { x: (innerWidth - size) / 2, y: along, w: size, h: size }
+        : { x: along, y: (innerHeight - size) / 2 - 10, w: size, h: size }
+      return { ...item, rect: fit(cell, item.textures.width / item.textures.height) }
     })
   }
 
+  private pick(x: number, y: number): number | null {
+    const found = this.gallery().findIndex(({ rect }) => inside(rect, x, y))
+    return found < 0 ? null : found
+  }
+
+  private pan(to: number): void {
+    const items = this.gallery()
+    const last = items[items.length - 1].rect
+    const end = this.layout.narrow ? last.y + last.h + this.scroll - innerHeight + 60 : last.x + last.w + this.scroll - innerWidth + 48
+    const next = clamp(to, 0, Math.max(0, end))
+    if (next === this.scroll) return
+    this.scroll = next
+    this.dirty = true
+    this.buildScrollTargets()
+  }
+
+  private buildScrollTargets(): void {
+    const items = this.gallery()
+    this.tags.querySelectorAll<HTMLButtonElement>('button.keys-only').forEach((button, i) => {
+      button.style.left = `${items[i].rect.x}px`
+      button.style.top = `${items[i].rect.y}px`
+    })
+  }
+
+  private reveal(index: number): void {
+    const { rect } = this.gallery()[index]
+    const start = this.layout.narrow ? rect.y : rect.x
+    const size = this.layout.narrow ? rect.h : rect.w
+    const room = this.layout.narrow ? innerHeight - 60 : innerWidth
+    if (start < 20) this.pan(this.scroll + start - 34)
+    else if (start + size > room - 20) this.pan(this.scroll + start + size - room + 48)
+  }
+
   private drawRack(): void {
-    this.scene.background('wall')
-    const cells = this.rackCells()
-    this.scene.fittings(cells, SAMPLES.length + this.hung.length)
-    ;[...this.samples, ...this.hung].forEach((textures, i) => {
-      this.scene.plate(textures, this.plateView(fit(cells[i], textures.width / textures.height), { window: [-0.34 - this.lean[0] * 0.2, -0.4 - this.lean[1] * 0.2] }))
+    this.scene.ground('gallery')
+    const phase = (this.selectedFor % (GALLERY_REPLAY_SECONDS + 2.5)) / GALLERY_REPLAY_SECONDS
+    this.gallery().forEach(({ rect, textures }, i) => {
+      if (rect.x > innerWidth || rect.x + rect.w < 0 || rect.y > innerHeight || rect.y + rect.h < 0) return
+      const chosen = i === this.selected
+      const lifted = chosen ? { ...rect, y: rect.y - 8 } : rect
+      this.scene.nail(lifted.x + lifted.w / 2, lifted.y - lifted.w * 0.085, lifted.w * 0.8, 0)
+      this.scene.shadow(lifted, chosen ? 16 : 3)
+      const replay = chosen && !this.reducedMotion.matches && phase < 1.15 ? phase * 1.12 : undefined
+      this.scene.plate(textures, this.plateView(lifted, { replay }))
     })
   }
 }

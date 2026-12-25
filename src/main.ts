@@ -8,6 +8,7 @@ async function start(): Promise<void> {
     document.querySelector<HTMLCanvasElement>('#bench')!,
     document.querySelector<HTMLElement>('#tags')!,
     document.querySelector<HTMLElement>('#status')!,
+    document.querySelector<HTMLElement>('#note')!,
   )
 }
 

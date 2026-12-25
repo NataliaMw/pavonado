@@ -3,13 +3,15 @@ body {
   margin: 0;
   height: 100%;
   overflow: hidden;
-  background: #6b4a30;
+  background: #2b3233;
   overscroll-behavior: none;
 }
 
 main {
   position: fixed;
   inset: 0;
+  font-family: Overpass, sans-serif;
+  font-weight: 800;
 }
 
 #bench {
@@ -18,14 +20,15 @@ main {
   height: 100%;
   touch-action: none;
   cursor: crosshair;
+  outline: none;
   user-select: none;
   -webkit-user-select: none;
   -webkit-touch-callout: none;
 }
 
-#bench:focus-visible {
-  outline: 3px solid #e9eef0;
-  outline-offset: -3px;
+body.keyboard #bench:focus-visible {
+  outline: 2px solid #f1ead8;
+  outline-offset: -2px;
 }
 
 button {
@@ -34,24 +37,76 @@ button {
   border: 0;
   background: transparent;
   cursor: pointer;
-  border-radius: 6px;
+  border-radius: 10px;
+  font: inherit;
+  color: #f1ead8;
+  outline: none;
 }
 
-button canvas {
-  display: block;
-  width: 100%;
-  height: 100%;
-  filter: drop-shadow(2px 3px 2px rgb(20 10 4 / 0.55));
+button.keys-only {
+  pointer-events: none;
 }
 
-button[aria-pressed='true'] canvas {
-  translate: 0 2px;
-  filter: drop-shadow(0 1px 1px rgb(20 10 4 / 0.7));
-}
-
-button:focus-visible {
-  outline: 3px solid #e9eef0;
+body.keyboard button:focus-visible {
+  outline: 2px solid #f1ead8;
   outline-offset: 2px;
+}
+
+.chalk,
+#note {
+  position: absolute;
+  font-size: 13px;
+  letter-spacing: 0.04em;
+  line-height: 22px;
+  text-align: center;
+  text-shadow: 0 1px 3px rgb(6 10 10 / 0.95), 0 0 8px rgb(6 10 10 / 0.8);
+  pointer-events: none;
+}
+
+.chalk {
+  opacity: 0;
+  white-space: nowrap;
+  transition: opacity 120ms;
+}
+
+button:hover .chalk,
+body.keyboard button:focus-visible .chalk {
+  opacity: 0.95;
+}
+
+#note {
+  left: 0;
+  right: 0;
+  bottom: 6px;
+  color: #f1ead8;
+  opacity: 0;
+  transition: opacity 300ms;
+}
+
+#note.shown {
+  opacity: 0.92;
+}
+
+button.word span {
+  display: block;
+  font-size: 15px;
+  letter-spacing: 0.03em;
+  text-shadow: 0 1px 4px rgb(4 8 10 / 0.95), 0 0 14px rgb(4 8 10 / 0.85);
+  border-bottom: 2px solid transparent;
+  width: max-content;
+  margin: 0 auto;
+  line-height: 24px;
+}
+
+button.word:hover span,
+button.word:focus-visible span {
+  border-bottom-color: currentColor;
+}
+
+#tags[data-room='rack'] button.word span {
+  padding: 0 12px;
+  background: rgb(8 22 28 / 0.86);
+  border-radius: 12px;
 }
 
 #status {
@@ -60,4 +115,10 @@ button:focus-visible {
   height: 1px;
   overflow: hidden;
   clip-path: inset(50%);
+}
+
+@media (max-width: 699px) and (orientation: portrait) {
+  #note {
+    bottom: 138px;
+  }
 }

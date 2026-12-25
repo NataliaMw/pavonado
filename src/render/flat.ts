@@ -2,8 +2,9 @@ import { BARE_LINEAR, buildTintTable, toSrgb, LUT_SIZE } from '../color/film'
 import { fromByte, type Snapshot } from '../sim/codec'
 import { MAX_THICKNESS } from '../sim/oxide'
 import { Cover, type Plate } from '../sim/plate'
-import type { BenchLayout, Tool } from '../app/layout'
-import type { Held, PlateHandle, PlateView, Stage } from './stage'
+import type { BenchLayout, Prop, Rect } from '../app/layout'
+import { reflection } from '../app/light'
+import type { Ground, Held, PlateHandle, PlateView, Stage } from './stage'
 
 interface FlatPlate extends PlateHandle {
   image: HTMLCanvasElement
@@ -36,15 +37,28 @@ export class Flat implements Stage {
     this.slots = layout
   }
 
-  background(kind: 'bench' | 'wall'): void {
-    this.ctx.fillStyle = kind === 'bench' ? '#6B4A30' : '#C9C3B8'
+  ground(kind: Ground): void {
+    this.ctx.fillStyle = { bench: '#3A4341', gallery: '#1F4456', window: '#16242C' }[kind]
     this.ctx.fillRect(0, 0, this.size.width, this.size.height)
+    if (kind !== 'bench') return
+    this.ctx.fillStyle = '#21546D'
+    this.ctx.fillRect(0, 0, this.size.width, this.slots!.wall.h)
   }
 
-  fittings(): void {}
+  shadow(rect: Rect): void {
+    this.ctx.fillStyle = 'rgb(0 0 0 / 0.35)'
+    this.ctx.fillRect(rect.x + 8, rect.y + 10, rect.w, rect.h)
+  }
 
-  tool(tool: Tool, held: Held | null): void {
-    const slot = this.slots!.slots[tool]
+  nail(x: number, y: number): void {
+    this.ctx.fillStyle = '#B8924A'
+    this.ctx.beginPath()
+    this.ctx.arc(x, y, 4, 0, Math.PI * 2)
+    this.ctx.fill()
+  }
+
+  prop(prop: Prop, held: Held | null): void {
+    const slot = this.slots!.slots[prop]
     const [x, y] = held ? held.tip : [slot.x, slot.y]
     this.ctx.fillStyle = '#A8874A'
     this.ctx.beginPath()
@@ -52,12 +66,16 @@ export class Flat implements Stage {
     this.ctx.fill()
   }
 
+  reflect(): void {}
+
+  glow(): void {}
+
   plate(handle: PlateHandle, view: PlateView): void {
     const { rect } = view
     const { image } = handle as FlatPlate
     this.ctx.drawImage(image, rect.x, rect.y, rect.w, rect.h)
     const shine = this.ctx.createLinearGradient(rect.x, rect.y, rect.x + rect.w, rect.y + rect.h * 0.6)
-    const centre = 0.3 - view.window[0] * 0.4
+    const centre = 0.5 + reflection(view.lean).sheen
     for (const [at, alpha] of [[centre - 0.18, 0], [centre, 0.3], [centre + 0.18, 0]]) {
       shine.addColorStop(Math.min(1, Math.max(0, at)), `rgb(233 238 240 / ${alpha})`)
     }

@@ -85,62 +85,84 @@ export function hummingbird(): Plate {
 
 export function beetle(): Plate {
   const plate = new Plate(S, S)
-  const edge = (side: number) => bezier(P(0.5 + side * 0.012, 0.12), P(0.5 + side * 0.44, 0.1), P(0.5 + side * 0.42, 0.72), P(0.5 + side * 0.012, 0.93))
+  const wing = (side: number) => bezier(P(0.5 + side * 0.006, 0.36), P(0.5 + side * 0.31, 0.34), P(0.5 + side * 0.24, 0.8), P(0.5 + side * 0.006, 0.93))
+  const line = (points: [number, number][], radius: number) => {
+    for (let i = 1; i < points.length; i++) plate.engrave(P(...points[i - 1]), P(...points[i]), radius)
+  }
   for (const side of [-1, 1]) {
-    curve(plate, edge(side), 4)
-    curve(plate, bezier(P(0.5 + side * 0.012, 0.12), P(0.5 + side * 0.012, 0.4), P(0.5 + side * 0.012, 0.7), P(0.5 + side * 0.012, 0.93)), 3)
-    for (const inset of [0.34, 0.66]) {
-      curve(plate, bezier(P(0.5 + side * inset * 0.14, 0.17), P(0.5 + side * inset * 0.43, 0.19), P(0.5 + side * inset * 0.42, 0.68), P(0.5 + side * inset * 0.08, 0.85)), 3)
+    const x = (dx: number) => 0.5 + side * dx
+    curve(plate, wing(side), 4)
+    line([[x(0.006), 0.36], [x(0.006), 0.93]], 2)
+    for (const inset of [0.34, 0.67]) {
+      curve(plate, bezier(P(x(inset * 0.09), 0.39), P(x(inset * 0.31), 0.41), P(x(inset * 0.25), 0.76), P(x(inset * 0.05), 0.87)), 2)
     }
+    curve(plate, bezier(P(x(0.02), 0.34), P(x(0.2), 0.34), P(x(0.19), 0.23), P(x(0.075), 0.215)), 3)
+    curve(plate, bezier(P(x(0.075), 0.215), P(x(0.115), 0.19), P(x(0.1), 0.125), P(x(0.01), 0.125)), 3)
+    line([[x(0.055), 0.14], [x(0.11), 0.085], [x(0.19), 0.075], [x(0.235), 0.035]], 3)
+    line([[x(0.18), 0.3], [x(0.27), 0.27], [x(0.31), 0.18], [x(0.355), 0.17]], 4)
+    line([[x(0.222), 0.5], [x(0.33), 0.5], [x(0.37), 0.59], [x(0.42), 0.6]], 4)
+    line([[x(0.185), 0.68], [x(0.3), 0.75], [x(0.31), 0.87], [x(0.36), 0.91]], 4)
   }
   quench(plate)
   for (const side of [-1, 1]) {
-    const lane = (w: number, top: number, bottom: number) => [P(0.5 + side * w * 0.72, top), P(0.5 + side * w, 0.4), P(0.5 + side * w * 0.94, 0.58), P(0.5 + side * w * 0.5, bottom)]
-    drag(plate, lane(0.052, 0.19, 0.83), 62)
+    const lane = (w: number, top: number, bottom: number) => [P(0.5 + side * w * 0.8, top), P(0.5 + side * w, 0.52), P(0.5 + side * w * 0.9, 0.68), P(0.5 + side * w * 0.45, bottom)]
+    drag(plate, lane(0.036, 0.41, 0.85), 60)
     wait(plate, 1); quench(plate)
-    drag(plate, lane(0.15, 0.23, 0.78), 96)
+    drag(plate, lane(0.098, 0.42, 0.8), 92)
     wait(plate, 1); quench(plate)
-    drag(plate, lane(0.262, 0.25, 0.71), 150)
+    drag(plate, lane(0.168, 0.44, 0.73), 135)
     wait(plate, 1); quench(plate)
+    touch(plate, P(0.5 + side * 0.075, 0.285), 1.15)
+    touch(plate, P(0.5 + side * 0.035, 0.175), 0.85)
   }
   return plate
 }
 
 export function guayas(): Plate {
   const plate = new Plate(S, S)
-  const skyline = (t: number) => {
-    const x = -0.02 + 1.04 * t
-    const hill = 0.17 * Math.exp(-(((x - 0.22) / 0.13) ** 2))
-    const roofs = x > 0.44 ? 0.012 * (Math.floor(x * 31) % 3) + 0.008 * (Math.floor(x * 17) % 2) : 0
-    return P(x, 0.535 - hill - roofs)
+  const line = (points: [number, number][], radius = 3) => {
+    for (let i = 1; i < points.length; i++) plate.engrave(P(...points[i - 1]), P(...points[i]), radius)
   }
-  curve(plate, skyline, 3, 360)
-  curve(plate, (t) => P(-0.02 + 1.04 * t, 0.605 + 0.003 * Math.sin(t * 9)), 3)
-  const tower: [number, number][] = [[0.205, 0.365], [0.212, 0.29], [0.228, 0.29], [0.235, 0.365]]
-  for (let i = 1; i < tower.length; i++) plate.engrave(P(...tower[i - 1]), P(...tower[i]), 2)
-  curve(plate, (t) => P(0.69 + 0.052 * Math.cos(t * Math.PI * 2), 0.385 + 0.052 * Math.sin(t * Math.PI * 2)), 3)
+  const hill = (x: number) => 0.62 - 0.21 * Math.exp(-(((x - 0.28) / 0.21) ** 2))
+  curve(plate, (t) => P(-0.02 + 1.04 * t, hill(-0.02 + 1.04 * t)), 3, 200)
+  curve(plate, (t) => P(-0.02 + 1.04 * t, 0.66 + 0.003 * Math.sin(t * 9)), 3)
+  const foot = hill(0.28)
+  line([[0.25, foot], [0.262, foot - 0.17], [0.298, foot - 0.17], [0.31, foot]])
+  line([[0.24, foot - 0.17], [0.32, foot - 0.17]])
+  line([[0.264, foot - 0.17], [0.264, foot - 0.215], [0.296, foot - 0.215], [0.296, foot - 0.17]])
+  line([[0.256, foot - 0.215], [0.28, foot - 0.25], [0.304, foot - 0.215], [0.256, foot - 0.215]])
+  line([[0.28, foot - 0.25], [0.28, foot - 0.285]], 2)
+  for (const level of [0.058, 0.115]) line([[0.253 + level * 0.06, foot - level], [0.307 - level * 0.06, foot - level]], 2)
+  const houses: [number, number][] = [[0.075, 0.585], [0.165, 0.548], [0.245, 0.515], [0.345, 0.53], [0.425, 0.578], [0.19, 0.615], [0.305, 0.6], [0.53, 0.615], [0.63, 0.612], [0.75, 0.615], [0.86, 0.605]]
+  for (const [x, y] of houses) {
+    line([[x - 0.033, y + 0.03], [x - 0.033, y - 0.018], [x, y - 0.048], [x + 0.033, y - 0.018], [x + 0.033, y + 0.03], [x - 0.033, y + 0.03]], 2)
+    line([[x - 0.033, y - 0.018], [x + 0.033, y - 0.018]], 2)
+  }
+  curve(plate, (t) => P(0.72 + 0.062 * Math.cos(t * Math.PI * 2), 0.3 + 0.062 * Math.sin(t * Math.PI * 2)), 3)
+  quench(plate)
   const stroke = (y: number, speed: number, from = -0.02, to = 1.02, strength = 1) => {
     drag(plate, [P(from, y), P(to, y)], speed, strength)
     wait(plate, 1.3)
     quench(plate)
   }
   stroke(0.02, 40)
-  stroke(0.11, 62)
-  stroke(0.19, 96)
-  stroke(0.27, 130)
-  stroke(0.33, 185)
-  stroke(0.405, 205)
-  touch(plate, P(0.69, 0.385), 0.8)
-  for (const x of [0.1, 0.19, 0.28]) touch(plate, P(x, 0.51), 2.6)
-  stroke(0.57, 66, 0.3)
-  stroke(0.66, 112)
-  stroke(0.745, 128, 0.05, 0.42)
-  stroke(0.835, 122, 0.55, 0.96)
+  stroke(0.1, 62)
+  stroke(0.175, 120, -0.02, 0.62)
+  stroke(0.23, 160, 0.4, 1.02)
+  stroke(0.37, 190, 0.45, 1.02)
+  stroke(0.45, 215, 0.55, 1.02)
+  touch(plate, P(0.72, 0.3), 0.9)
+  for (const [i, [x, y]] of houses.entries()) touch(plate, P(x, y + 0.006), [0.75, 1.5, 0.95, 2.2][i % 4])
+  touch(plate, P(0.28, foot - 0.08), 0.85)
+  touch(plate, P(0.28, foot - 0.19), 1.3)
+  stroke(0.7, 112)
+  stroke(0.775, 128, 0.05, 0.42)
+  stroke(0.85, 122, 0.55, 0.96)
   stroke(0.93, 96, 0.18, 0.8)
-  stroke(0.715, 120, 0.52, 0.86)
-  stroke(0.77, 100, -0.02, 0.4)
-  stroke(0.8, 135, 0.6, 1.02)
-  stroke(0.87, 88, 0.08, 0.92)
-  stroke(0.985, 48)
+  stroke(0.74, 120, 0.52, 0.86)
+  stroke(0.805, 100, -0.02, 0.4)
+  stroke(0.83, 135, 0.6, 1.02)
+  stroke(0.89, 88, 0.08, 0.92)
+  stroke(0.99, 48)
   return plate
 }
