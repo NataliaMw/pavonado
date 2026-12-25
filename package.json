@@ -1,0 +1,22 @@
+{
+  "name": "pavonado",
+  "version": "1.0.0",
+  "private": true,
+  "license": "MIT",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc --noEmit && vite build && node scripts/inline.mjs",
+    "preview": "vite preview --port 4179",
+    "test": "vitest run",
+    "samples": "vite build --ssr scripts/samples.ts --outDir node_modules/.samples --logLevel error && node node_modules/.samples/samples.js"
+  },
+  "devDependencies": {
+    "@fontsource/overpass": "^5.3.1",
+    "@types/node": "^26.6.12",
+    "typescript": "^7.1.2",
+    "vite": "^8.4.6",
+    "vite-node": "^6.0.0",
+    "vitest": "^4.1.12"
+  }
+}
