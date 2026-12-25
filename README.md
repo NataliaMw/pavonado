@@ -6,6 +6,8 @@ There is no colour picker. Straw, bronze, purple and blue are the thickness of t
 
 ![The bench: a mirror plate that holds the window and Cerro Santa Ana, three spots of heat colour, the tools on a stone top and the samples on the wall](docs/bench.png)
 
+**Try it:** https://nataliamw.github.io/pavonado/
+
 ## Run it
 
 ```
