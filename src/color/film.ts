@@ -3,12 +3,17 @@ import { MAX_THICKNESS, TEMPER_STEPS } from '../sim/oxide'
 export type Rgb = [number, number, number]
 
 const BARE_STEEL = '#B9BCBD'
-const OVERHEATED = '#6B6F72'
+const SECOND_ORDER: [number, string][] = [
+  [137, '#8FB3A2'],
+  [144, '#B9AE72'],
+  [151, '#97787A'],
+  [164, '#62656A'],
+  [200, '#4E5054'],
+]
 const FILM = { n: 3.2, k: 0.197, dispersion: -1 }
 const STEEL = { n: 3.48, k: 1.85, slope: -0.528 }
 const SATURATION_GAIN = 2.33
-const GREY_FROM = 133
-const GREY_FULL = 150
+const SECOND_ORDER_FROM = 132
 
 type Complex = [number, number]
 
@@ -115,9 +120,20 @@ export function oxideColour(nm: number): Rgb {
   const straw = calibrated(FIRST_STEP)
   const onset = smooth(FAINT_FROM, FIRST_STEP, nm)
   const film = nm < FIRST_STEP ? (bare.map((v, i) => v + (straw[i] - v) * onset) as Rgb) : calibrated(nm)
-  const blend = smooth(GREY_FROM, GREY_FULL, nm)
-  const grey = hexToLinear(OVERHEATED)
-  return film.map((v, i) => Math.min(1, v + (grey[i] - v) * blend)) as Rgb
+  return secondOrder(film, nm)
+}
+
+function secondOrder(film: Rgb, nm: number): Rgb {
+  if (nm <= SECOND_ORDER_FROM) return film.map((v) => Math.min(1, v)) as Rgb
+  let from = SECOND_ORDER_FROM
+  let colour = calibrated(SECOND_ORDER_FROM)
+  for (const [to, hex] of SECOND_ORDER) {
+    const next = hexToLinear(hex)
+    if (nm <= to) return colour.map((v, i) => v + (next[i] - v) * smooth(from, to, nm)) as Rgb
+    from = to
+    colour = next
+  }
+  return colour
 }
 
 export const LUT_SIZE = 256

@@ -115,7 +115,8 @@ describe('the plate', () => {
     burn(plate, 3)
     plate.grind({ x: CENTRE, y: CENTRE }, 10, Math.PI / 4)
     expect(at(plate, CENTRE)).toBe(0)
-    expect(plate.grain[CENTRE * SIZE + CENTRE]).toBe(64)
+    expect(plate.grain[CENTRE * SIZE + CENTRE]).toBeGreaterThan(0)
+    expect(plate.grain[(CENTRE - 8) * SIZE + CENTRE]).not.toBe(plate.grain[(CENTRE + 8) * SIZE + CENTRE + 4])
     expect(at(plate, CENTRE + 20)).toBeGreaterThan(0)
   })
 
@@ -148,8 +149,8 @@ describe('the plate', () => {
 
   it('turns grey when badly overheated', () => {
     const plate = new Plate(SIZE, SIZE)
-    burn(plate, 14)
-    expect(at(plate, CENTRE)).toBeGreaterThan(160)
+    burn(plate, 18)
+    expect(at(plate, CENTRE)).toBeGreaterThan(145)
     expect(plate.celsiusAt(CENTRE, CENTRE)).toBeGreaterThan(330)
   })
 

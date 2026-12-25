@@ -12,6 +12,7 @@ const GROOVE_LINK = 0.002
 const CLAY_LEAK = 0.07
 const QUIET = 1.5
 const CLAY_COOKS_AT = 90
+const RAYS = 1440
 
 export const Cover = { bare: 0, groove: 1, clay: 2, brass: 3, cracked: 4 } as const
 
@@ -26,7 +27,10 @@ export class Plate {
   readonly soak: Float32Array
   readonly cover: Uint8Array
   readonly grain: Uint8Array
+  readonly born: Float32Array
+  clock = 0
   coloured = 0
+  private readonly lit = new Float32Array(RAYS)
   changed = { cover: true, grain: true }
 
   constructor(
@@ -38,6 +42,7 @@ export class Plate {
     this.soak = new Float32Array(width * height)
     this.cover = new Uint8Array(width * height)
     this.grain = new Uint8Array(width * height)
+    this.born = new Float32Array(width * height)
   }
 
   celsiusAt(x: number, y: number): number {
@@ -57,7 +62,9 @@ export class Plate {
   torch(at: Point, seconds: number, strength = 1): void {
     const { sigma, power, ceiling } = FLAME
     const reach = sigma * 3
+    this.castFlame(at, reach)
     this.visit(at, reach, (i, distance2) => {
+      if (!this.reaches(at, i, distance2)) return
       const shape = Math.exp(-distance2 / (2 * sigma * sigma))
       const covered = this.cover[i] === Cover.clay || this.cover[i] === Cover.cracked ? CLAY_LEAK : 1
       const headroom = Math.max(0, 1 - (this.heat.rise[i] + this.soak[i]) / ceiling)
@@ -75,12 +82,26 @@ export class Plate {
     })
   }
 
-  grind(at: Point, radius: number, angle: number): void {
-    const turns = ((angle / Math.PI) % 1 + 1) % 1
-    const byte = Math.round(turns * 255)
-    this.visit(at, radius, (i) => {
-      this.thickness[i] = 0
-      this.grain[i] = byte
+  grind(at: Point, radius: number, angle: number, pressure = 1): void {
+    const core = radius * 0.45
+    this.visit(at, radius, (i, distance2) => {
+      const distance = Math.sqrt(distance2)
+      const t = Math.min(1, Math.max(0, (radius - distance) / (radius - core)))
+      const weight = t * t * (3 - 2 * t) * pressure
+      if (weight <= 0) return
+      const x = i % this.width
+      const y = (i / this.width) | 0
+      this.thickness[i] = weight > 0.98 ? 0 : this.thickness[i] * (1 - weight)
+      if (this.thickness[i] < 1) {
+        this.thickness[i] = 0
+        this.born[i] = 0
+      }
+      if (weight > 0.12) {
+        const around = distance < 1 ? angle : Math.atan2(y - at.y, x - at.x) + Math.PI / 2
+        const bend = Math.atan2(Math.sin(2 * (around - angle)), Math.cos(2 * (around - angle))) / 2
+        const turns = (((angle + bend * Math.min(1, distance / radius + 0.25)) / Math.PI) % 1 + 1) % 1
+        this.grain[i] = 1 + Math.round(turns * 254)
+      }
       if (this.cover[i] === Cover.clay || this.cover[i] === Cover.cracked) this.setCover(i, Cover.bare)
     })
     this.changed.grain = true
@@ -145,6 +166,7 @@ export class Plate {
     const sink = Math.exp(-SINK_COOLING * seconds)
     const release = 1 - Math.exp(-seconds / SOAK_SECONDS)
     const next = emptyBox()
+    this.clock += seconds
     for (let y = box.y0; y <= box.y1; y++) {
       let first = -1
       let last = -1
@@ -167,6 +189,7 @@ export class Plate {
           const after = grow(before, value + AMBIENT, seconds)
           if (after > before) {
             thickness[i] = after
+            if (before === 0) this.born[i] = this.clock
             this.coloured++
           }
         }
@@ -174,6 +197,34 @@ export class Plate {
       if (first >= 0) include(next, first, y, last, y)
     }
     heat.box = next
+  }
+
+  private castFlame(at: Point, reach: number): void {
+    const { width, height, cover, lit } = this
+    for (let ray = 0; ray < RAYS; ray++) {
+      const turn = (ray / RAYS) * Math.PI * 2
+      const dx = Math.cos(turn)
+      const dy = Math.sin(turn)
+      let open = false
+      let distance = 0
+      for (; distance <= reach; distance++) {
+        const x = Math.round(at.x + dx * distance)
+        const y = Math.round(at.y + dy * distance)
+        if (x < 0 || y < 0 || x >= width || y >= height) continue
+        if (cover[y * width + x] !== Cover.groove) open = true
+        else if (open) break
+      }
+      lit[ray] = distance > reach ? Infinity : distance
+    }
+  }
+
+  private reaches(at: Point, i: number, distance2: number): boolean {
+    const x = i % this.width
+    const y = (i / this.width) | 0
+    const turn = Math.atan2(y - at.y, x - at.x) / (Math.PI * 2)
+    const ray = Math.round((turn < 0 ? turn + 1 : turn) * RAYS) % RAYS
+    const limit = this.lit[ray]
+    return distance2 < limit * limit
   }
 
   private cut(i: number): void {
@@ -244,4 +295,26 @@ export function engraveFirstGroove(plate: Plate): void {
     y: height * (0.14 + 0.72 * t),
   })
   for (let s = 0; s < 40; s++) plate.engrave(at(s / 40), at((s + 1) / 40))
+}
+
+export function turnPlate(plate: Plate): Plate {
+  const turned = new Plate(plate.height, plate.width)
+  for (let y = 0; y < turned.height; y++) {
+    for (let x = 0; x < turned.width; x++) {
+      const to = y * turned.width + x
+      const from = (plate.height - 1 - x) * plate.width + y
+      turned.thickness[to] = plate.thickness[from]
+      turned.cover[to] = plate.cover[from]
+      turned.born[to] = plate.born[from]
+      turned.heat.rise[to] = plate.heat.rise[from]
+      turned.soak[to] = plate.soak[from]
+      const grain = plate.grain[from]
+      turned.grain[to] = grain ? 1 + ((grain - 1 + 127) % 254) : 128
+    }
+  }
+  turned.clock = plate.clock
+  turned.coloured = plate.coloured
+  turned.heat.box = { x0: 0, y0: 0, x1: turned.width - 1, y1: turned.height - 1 }
+  turned.relink()
+  return turned
 }

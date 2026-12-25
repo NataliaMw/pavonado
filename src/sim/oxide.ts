@@ -3,6 +3,8 @@ export const MAX_THICKNESS = 200
 export const REFERENCE_SECONDS = 2.2
 export const GROWTH_ORDER = 5
 export const COLOURING_FLOOR = 180
+export const SECOND_ORDER_FROM = 131
+const SECOND_ORDER_PACE = 0.12
 
 export const TEMPER_STEPS = [
   { name: 'light straw', celsius: 205, nm: 82, target: '#D8C27A' },
@@ -41,6 +43,8 @@ export function grow(thickness: number, celsius: number, seconds: number): numbe
   const reference = REFERENCE_POWER[celsius >= TABLE_TOP ? TABLE_TOP : celsius | 0]
   const squared = thickness * thickness
   const gained = squared * squared * thickness + (reference * seconds) / REFERENCE_SECONDS
-  const next = gained ** (1 / GROWTH_ORDER)
+  const free = gained ** (1 / GROWTH_ORDER)
+  const knee = Math.max(thickness, SECOND_ORDER_FROM)
+  const next = free <= knee ? free : knee + (free - knee) * SECOND_ORDER_PACE
   return next > MAX_THICKNESS ? MAX_THICKNESS : next > thickness ? next : thickness
 }

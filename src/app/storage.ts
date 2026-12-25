@@ -41,8 +41,10 @@ export function restore(saved: Snapshot): Plate {
       const kind = corners.map((i) => saved.cover[i]).find((k, _, all) => all.filter((other) => other === k).length > 2)
       plate.cover[to] = kind ?? saved.cover[corners[0]]
       plate.grain[to] = saved.grain[corners[0]]
+      plate.born[to] = saved.order ? saved.order[corners[0]] / 255 : 0
     }
   }
+  plate.clock = 1
   plate.relink()
   plate.changed.grain = true
   return plate

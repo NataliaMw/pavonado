@@ -7,6 +7,7 @@ export interface Snapshot {
   thickness: Uint8Array
   cover: Uint8Array
   grain: Uint8Array
+  order?: Uint8Array
 }
 
 export interface EncodedSnapshot {
@@ -15,6 +16,7 @@ export interface EncodedSnapshot {
   thickness: string
   cover: string
   grain: string
+  order?: string
 }
 
 export const toByte = (nm: number) => Math.round((Math.min(nm, MAX_THICKNESS) / MAX_THICKNESS) * 255)
@@ -43,6 +45,7 @@ export function snapshot(plate: Plate): Snapshot {
     thickness: halve(plate.thickness, width, height, toByte),
     cover: halve(plate.cover, width, height),
     grain: halve(plate.grain, width, height),
+    order: halve(plate.born, width, height, (born) => (born ? 1 + Math.round((born / plate.clock) * 254) : 0)),
   }
 }
 
@@ -78,6 +81,7 @@ export const encode = (s: Snapshot): EncodedSnapshot => ({
   thickness: packRuns(s.thickness),
   cover: packRuns(s.cover),
   grain: packRuns(s.grain),
+  ...(s.order && { order: packRuns(s.order) }),
 })
 
 export const decode = (e: EncodedSnapshot): Snapshot => ({
@@ -86,4 +90,5 @@ export const decode = (e: EncodedSnapshot): Snapshot => ({
   thickness: unpackRuns(e.thickness, e.width * e.height),
   cover: unpackRuns(e.cover, e.width * e.height),
   grain: unpackRuns(e.grain, e.width * e.height),
+  ...(e.order && { order: unpackRuns(e.order, e.width * e.height) }),
 })
